@@ -11,6 +11,7 @@ class ResearchRequest(BaseModel):
     published_from: date | None = None
     published_to: date | None = None
     allow_cloud: bool = False
+    model_tier: Literal["auto", "base", "large"] = "auto"
 
     @model_validator(mode="after")
     def validate_date_range(self) -> "ResearchRequest":
@@ -24,17 +25,21 @@ class ResearchRequest(BaseModel):
 
 
 class SourceReference(BaseModel):
+    citation: str
     arxiv_id: str
     title: str
     url: str
+    pdf_url: str | None = None
 
 
 class EvidenceReference(BaseModel):
+    citation: str
     chunk_id: str
     arxiv_id: str
     page: int | None = None
     section: str | None = None
     text: str
+    score: float
 
 
 class RoutingDecision(BaseModel):
@@ -52,4 +57,5 @@ class ResearchResponse(BaseModel):
     evidence: list[EvidenceReference]
     routing: RoutingDecision
     message: str
-
+    citation_coverage: float = Field(default=0, ge=0, le=1)
+    duration_ms: float = Field(default=0, ge=0)

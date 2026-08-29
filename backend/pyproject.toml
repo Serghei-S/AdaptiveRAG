@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "arxiv-research-assistant-backend"
-version = "0.1.0"
+version = "0.2.0"
 description = "Backend for a local-first arXiv research assistant"
 requires-python = ">=3.12"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
   "httpx>=0.28,<1",
   "pymupdf>=1.26,<2",
   "pydantic-settings>=2.10,<3",
+  "prometheus-client>=0.22,<1",
   "sqlalchemy[asyncio]>=2.0,<3",
   "uvicorn[standard]>=0.35,<1",
 ]

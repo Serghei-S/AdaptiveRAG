@@ -6,6 +6,13 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings
+from app.observability.metrics import (
+    OLLAMA_GENERATION_DURATION,
+    OLLAMA_SWITCHES,
+    OLLAMA_TOKENS,
+    OLLAMA_TOKENS_PER_SECOND,
+    observe_runtime,
+)
 from app.schemas.models import ModelTier
 
 
@@ -83,7 +90,9 @@ class OllamaModelManager:
 
     async def running(self) -> list[dict[str, Any]]:
         payload = await self._request("GET", "/api/ps")
-        return [runtime_model(model) for model in payload.get("models", [])]
+        running = [runtime_model(model) for model in payload.get("models", [])]
+        observe_runtime(running[0] if running else None)
+        return running
 
     async def catalog(self) -> dict[str, Any]:
         installed = await self.installed_names()
@@ -107,14 +116,22 @@ class OllamaModelManager:
         }
 
     async def _unload(self, model: str) -> None:
-        await self._request(
-            "POST",
-            "/api/generate",
-            json={"model": model, "prompt": "", "stream": False, "keep_alive": 0},
-        )
+        if model == self.settings.ollama_embedding_model:
+            await self._request(
+                "POST",
+                "/api/embed",
+                json={"model": model, "input": "", "keep_alive": 0},
+            )
+        else:
+            await self._request(
+                "POST",
+                "/api/generate",
+                json={"model": model, "prompt": "", "stream": False, "keep_alive": 0},
+            )
 
     async def _switch_unlocked(self, tier: ModelTier) -> dict[str, Any]:
         target = resolve_model(self.settings, tier)
+        OLLAMA_SWITCHES.labels(tier).inc()
         installed = await self.installed_names()
         if target not in installed:
             raise OllamaModelError(f"Model {target!r} is not installed. Run: ollama pull {target}")
@@ -142,6 +159,45 @@ class OllamaModelManager:
         if selected is None:
             raise OllamaModelError(f"Ollama did not report {target!r} as loaded")
         return {"tier": tier, "model": target, "unloaded": unloaded, "runtime": selected}
+
+    async def embed(self, texts: list[str], *, unload_after: bool = False) -> list[list[float]]:
+        if not texts:
+            return []
+
+        model = self.settings.ollama_embedding_model
+        async with self.lock:
+            installed = await self.installed_names()
+            if model not in installed:
+                raise OllamaModelError(
+                    f"Embedding model {model!r} is not installed. Run: ollama pull {model}"
+                )
+
+            for running_model in await self.running():
+                if running_model["name"] != model:
+                    await self._unload(running_model["name"])
+
+            payload = await self._request(
+                "POST",
+                "/api/embed",
+                json={
+                    "model": model,
+                    "input": texts,
+                    "dimensions": self.settings.ollama_embedding_dimensions,
+                    "truncate": True,
+                    "keep_alive": 0 if unload_after else self.settings.ollama_keep_alive,
+                },
+            )
+            embeddings = payload.get("embeddings") or []
+            if len(embeddings) != len(texts):
+                raise OllamaModelError(
+                    f"Ollama returned {len(embeddings)} embeddings for {len(texts)} texts"
+                )
+            if any(
+                len(vector) != self.settings.ollama_embedding_dimensions
+                for vector in embeddings
+            ):
+                raise OllamaModelError("Ollama returned an unexpected embedding dimension")
+            return [[float(value) for value in vector] for vector in embeddings]
 
     async def switch(self, tier: ModelTier) -> dict[str, Any]:
         async with self.lock:
@@ -186,6 +242,15 @@ class OllamaModelManager:
                 if eval_count and eval_duration
                 else None
             )
+            OLLAMA_GENERATION_DURATION.labels(switched["model"]).observe(
+                eval_duration / 1_000_000_000
+            )
+            OLLAMA_TOKENS.labels(switched["model"], "prompt").inc(
+                int(payload.get("prompt_eval_count") or 0)
+            )
+            OLLAMA_TOKENS.labels(switched["model"], "output").inc(eval_count)
+            if tokens_per_second is not None:
+                OLLAMA_TOKENS_PER_SECOND.labels(switched["model"]).set(tokens_per_second)
             message = payload.get("message") or {}
             return {
                 "tier": tier,

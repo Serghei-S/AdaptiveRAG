@@ -1,79 +1,86 @@
 # AdaptiveRAG
 
-Локально-ориентированный AI-ассистент для поиска и анализа научных статей arXiv. Это начальный скелет проекта: веб-интерфейс, API, PostgreSQL, Qdrant и подключение к Ollama, установленному в Windows.
+Локально-ориентированный AI-ассистент для анализа научных статей arXiv. MVP индексирует подготовленный корпус в Qdrant, находит релевантные фрагменты multilingual-моделью embeddings и формирует проверяемый ответ через Ollama с привязкой `[S#]` к статьям и evidence.
 
-## Что уже работает
+## Что работает
 
-- React/Vite-интерфейс с формой исследовательского запроса.
-- FastAPI с версионированным API и OpenAPI-документацией.
-- Health-check PostgreSQL, Qdrant и Ollama.
-- Model manager для безопасного переключения 4B/9B: одновременно в памяти
-  находится не более одной модели.
-- Тестовый chat endpoint для прямой проверки локальных моделей.
-- Начальный контракт `POST /api/v1/research`.
-- Docker Compose для инфраструктуры и приложений.
-- Облачный fallback выключен по умолчанию.
-
-Сам research pipeline пока намеренно не реализован. Следующая итерация: поиск arXiv, загрузка PDF и построение индексируемых фрагментов.
-
-## Структура
-
-```text
-.
-├── backend/              FastAPI API
-├── frontend/             React/Vite UI
-├── docs/                 Архитектурные решения
-├── compose.yaml          Все контейнерные сервисы
-└── .env.example          Настройки окружения
-```
+- Полный pipeline: вопрос → embedding → Qdrant retrieval → context builder → LLM → проверка ссылок.
+- Локальный корпус по RAG и снижению галлюцинаций: 6 статей, 284 page-aware фрагмента.
+- `qwen3-embedding:0.6b` с векторами размерности 768 для русских и английских запросов.
+- Адаптивный выбор между `qwen3.5:4b-q4_K_M` и `qwen3.5:9b-q4_K_M`; одновременно загружается только одна модель.
+- Опциональный fallback на OpenAI-compatible cloud endpoint, выключенный по умолчанию.
+- Web UI с ответом, источниками, релевантными фрагментами, score и решением model router.
+- Prometheus-метрики HTTP, этапов RAG, индексации, генерации, CPU/RAM backend и загрузки Ollama.
+- Автоматически подготовленный dashboard Grafana.
 
 ## Быстрый запуск
 
 Требования: Docker Desktop и Ollama для Windows.
 
-1. Создайте локальный файл настроек:
+```powershell
+Copy-Item .env.example .env
+ollama pull qwen3.5:4b-q4_K_M
+ollama pull qwen3.5:9b-q4_K_M
+ollama pull qwen3-embedding:0.6b
+docker compose up --build -d
+```
 
-   ```powershell
-   Copy-Item .env.example .env
-   ```
+При первом запуске создайте векторный индекс кнопкой «Создать индекс» в UI или через API:
 
-2. Убедитесь, что Ollama отвечает:
+```powershell
+curl.exe -X POST http://127.0.0.1:8000/api/v1/corpus/index `
+  -H "Content-Type: application/json" `
+  -d '{"recreate":false}'
+```
 
-   ```powershell
-   curl.exe --noproxy "*" http://127.0.0.1:11434/api/version
-   ```
+На текущем ноутбуке индексация 284 фрагментов занимает около трёх минут. Индекс хранится в Docker volume и переживает обычный перезапуск контейнеров.
 
-3. Загрузите две локальные модели:
+Сервисы:
 
-   ```powershell
-   ollama pull qwen3.5:4b-q4_K_M
-   ollama pull qwen3.5:9b-q4_K_M
-   ```
+- UI: http://localhost:3000
+- API docs: http://localhost:8000/docs
+- readiness: http://localhost:8000/api/v1/health/ready
+- corpus status: http://localhost:8000/api/v1/corpus/status
+- Qdrant: http://localhost:6333/dashboard
+- Prometheus: http://localhost:9090
+- Grafana: http://localhost:3001/d/adaptive-rag-mvp/adaptiverag-mvp
 
-4. Запустите Docker Desktop, затем проект:
+Grafana доступна без входа в режиме Viewer. Для администрирования локальные значения по умолчанию — `admin` / `admin`; перед любым сетевым развёртыванием обязательно задайте `GRAFANA_ADMIN_PASSWORD`.
 
-   ```powershell
-   docker compose up --build
-   ```
+## Research API
 
-5. Откройте:
+```http
+POST /api/v1/research
+Content-Type: application/json
 
-   - UI: http://localhost:3000
-   - API docs: http://localhost:8000/docs
-   - readiness: http://localhost:8000/api/v1/health/ready
-   - model manager: http://localhost:8000/api/v1/models
-   - Qdrant dashboard: http://localhost:6333/dashboard
+{
+  "question": "Какие методы снижения галлюцинаций используются в RAG?",
+  "max_papers": 6,
+  "allow_cloud": false,
+  "model_tier": "auto"
+}
+```
 
-Если команда `ollama` не появилась в уже открытом терминале, перезапустите терминал. Стандартный путь Windows: `%LOCALAPPDATA%\Programs\Ollama\ollama.exe`.
+`model_tier` принимает `auto`, `base` или `large`. Ответ содержит текст, модель и причину маршрутизации, список статей, evidence с номером страницы и score, долю процитированных источников и полное время обработки.
 
-## Локальная разработка
+## Модели и ресурсы
+
+- 4B — основной быстрый tier; в измерении на этом ноутбуке около 12,45 ток/с.
+- 9B — tier для сравнений и аналитических запросов; около 4,95 ток/с и частичный CPU offload.
+- Embedding-модель целиком помещается в GTX 1650 4 ГБ и выгружается перед генерацией.
+- Контекст ограничен 4096 токенами; evidence builder дополнительно ограничивает объём контекста.
+
+Подробности: [docs/model-capacity.md](docs/model-capacity.md).
+
+## Разработка и проверки
 
 Backend:
 
 ```powershell
-py -3.13 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".\backend[dev]"
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend\src --reload
+.\.venv\Scripts\python.exe -m ruff check backend\src backend\tests
+.\.venv\Scripts\python.exe -m pytest backend\tests
 ```
 
 Frontend:
@@ -81,76 +88,14 @@ Frontend:
 ```powershell
 Set-Location frontend
 npm install
-npm run dev
+npm run lint
+npm run build
 ```
 
-При локальном запуске backend вне Docker задайте доступный `DATABASE_URL` либо используйте только liveness endpoint. Readiness ожидаемо отметит незапущенные зависимости как `down`.
+## Ограничения текущего MVP
 
-## API-контракт скелета
+- Поиск выполняется по подготовленному локальному корпусу; live-поиск arXiv и фоновое пополнение индекса ещё не подключены к UI.
+- Проверка `[S#]` гарантирует существование ссылки, но не заменяет entailment-проверку каждого утверждения.
+- История запросов и многопользовательская авторизация пока не реализованы.
 
-```http
-POST /api/v1/research
-Content-Type: application/json
-
-{
-  "question": "Сравни современные подходы к RAG",
-  "max_papers": 8,
-  "allow_cloud": false
-}
-```
-
-Сейчас endpoint возвращает идентификатор запроса и статус `scaffold`. Это позволяет развивать frontend и backend независимо, не выдавая заглушку за реальный научный ответ.
-
-## Локальные модели
-
-- `qwen3.5:4b-q4_K_M` — базовая локальная модель.
-- `qwen3.5:9b-q4_K_M` — большая модель, загружаемая только по требованию.
-- Контекст по умолчанию ограничен 4096 токенами с учётом 4 ГБ VRAM.
-- Перед сменой tier backend явно выгружает текущую модель; Ollama дополнительно
-  настроена на `OLLAMA_MAX_LOADED_MODELS=1` и `OLLAMA_NUM_PARALLEL=1`.
-
-На текущем ноутбуке под полным Docker-стеком измерено около 12,45 ток/с для
-4B и 4,95 ток/с для 9B в коротком non-thinking тесте. 9B использует примерно
-73% CPU / 27% GPU и должна выгружаться после сложного запроса. Подробности:
-[docs/model-capacity.md](docs/model-capacity.md).
-
-Переключить модель через API:
-
-```powershell
-curl.exe -X POST http://localhost:8000/api/v1/models/switch `
-  -H "Content-Type: application/json" `
-  -d '{"tier":"large"}'
-```
-
-Прямая проверка генерации доступна через `POST /api/v1/models/chat`. Этот endpoint
-проверяет model tier, но не заменяет будущий research pipeline с retrieval и цитатами.
-
-Повторить benchmark:
-
-```powershell
-.\.venv\Scripts\python.exe backend\scripts\benchmark_ollama.py
-```
-
-## Тестовый корпус
-
-Подготовлен небольшой корпус по теме RAG и снижения галлюцинаций: 6 статей, 87 страниц и 284 page-aware фрагмента. Данные находятся в `data/sample_rag_hallucination` и не добавляются в Git.
-
-Повторить загрузку и парсинг:
-
-```powershell
-.\.venv\Scripts\python.exe backend\scripts\prepare_arxiv_dataset.py `
-  --limit 6 `
-  --output data\sample_rag_hallucination
-```
-
-Описание корпуса: [docs/sample-dataset.md](docs/sample-dataset.md).
-
-## Следующие этапы
-
-1. Подключение arXiv/PDF parser к API и фоновому worker.
-2. Нормализация и расширение русскоязычного поискового запроса.
-3. Multilingual embeddings и Qdrant collection.
-4. Retrieval, context builder и ответы Ollama с цитатами.
-5. Набор оценки качества и только затем model router/cloud fallback.
-
-Подробнее: [docs/architecture.md](docs/architecture.md).
+Следующий практический этап — live ingestion arXiv, очередь фоновой обработки PDF и автоматические quality evals. Архитектура и корпус описаны в [docs/architecture.md](docs/architecture.md) и [docs/sample-dataset.md](docs/sample-dataset.md).

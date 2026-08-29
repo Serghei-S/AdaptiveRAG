@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Request
 
 from app.core.config import get_settings
+from app.observability.metrics import DEPENDENCY_UP
 from app.schemas.health import DependencyStatus, LivenessResponse, ReadinessResponse
 from app.services.health import check_http_dependency, check_postgres
 
@@ -36,10 +37,11 @@ async def readiness(request: Request) -> ReadinessResponse:
         "qdrant": qdrant,
         "ollama": ollama,
     }
+    for name, dependency in dependencies.items():
+        DEPENDENCY_UP.labels(name).set(1 if dependency.status == "up" else 0)
     is_ready = all(item.status == "up" for item in dependencies.values())
     return ReadinessResponse(
         status="ready" if is_ready else "degraded",
         timestamp=datetime.now(UTC),
         dependencies=dependencies,
     )
-

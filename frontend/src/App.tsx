@@ -2,11 +2,15 @@ import { FormEvent, useEffect, useState } from 'react'
 
 import {
   createResearchRequest,
+  getCorpusStatus,
   getModels,
   getReadiness,
+  indexCorpus,
   switchModel,
+  type CorpusStatus,
   type ModelCatalog,
   type ModelTier,
+  type ResearchModelTier,
   type ReadinessResponse,
   type ResearchResponse,
 } from './api'
@@ -17,11 +21,15 @@ function App() {
   const [question, setQuestion] = useState(EXAMPLE_QUESTION)
   const [maxPapers, setMaxPapers] = useState(8)
   const [allowCloud, setAllowCloud] = useState(false)
+  const [modelTier, setModelTier] = useState<ResearchModelTier>('auto')
   const [health, setHealth] = useState<ReadinessResponse | null>(null)
   const [healthError, setHealthError] = useState('')
   const [models, setModels] = useState<ModelCatalog | null>(null)
   const [modelError, setModelError] = useState('')
   const [switchingTier, setSwitchingTier] = useState<ModelTier | null>(null)
+  const [corpus, setCorpus] = useState<CorpusStatus | null>(null)
+  const [corpusError, setCorpusError] = useState('')
+  const [isIndexing, setIsIndexing] = useState(false)
   const [result, setResult] = useState<ResearchResponse | null>(null)
   const [submitError, setSubmitError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -37,7 +45,25 @@ function App() {
       .catch((error: unknown) => {
         setModelError(error instanceof Error ? error.message : String(error))
       })
+    getCorpusStatus()
+      .then(setCorpus)
+      .catch((error: unknown) => {
+        setCorpusError(error instanceof Error ? error.message : String(error))
+      })
   }, [])
+
+  async function handleIndexCorpus() {
+    setIsIndexing(true)
+    setCorpusError('')
+    try {
+      setCorpus(await indexCorpus(corpus?.status === 'partial'))
+      setModels(await getModels())
+    } catch (error) {
+      setCorpusError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setIsIndexing(false)
+    }
+  }
 
   async function handleModelSwitch(tier: ModelTier) {
     setSwitchingTier(tier)
@@ -63,6 +89,7 @@ function App() {
         question,
         max_papers: maxPapers,
         allow_cloud: allowCloud,
+        model_tier: modelTier,
       })
       setResult(response)
     } catch (error) {
@@ -122,6 +149,20 @@ function App() {
               />
             </label>
 
+            <label className="compact-field model-select">
+              <span>Маршрут</span>
+              <select
+                value={modelTier}
+                onChange={(event) =>
+                  setModelTier(event.target.value as ResearchModelTier)
+                }
+              >
+                <option value="auto">Авто</option>
+                <option value="base">Базовая 4B</option>
+                <option value="large">Большая 9B</option>
+              </select>
+            </label>
+
             <label className="toggle-field">
               <input
                 type="checkbox"
@@ -132,8 +173,15 @@ function App() {
             </label>
           </div>
 
-          <button type="submit" disabled={isSubmitting}>
-            {isSubmitting ? 'Создаю запрос…' : 'Начать исследование'}
+          <button
+            type="submit"
+            disabled={isSubmitting || corpus?.status !== 'ready'}
+          >
+            {isSubmitting
+              ? 'Модель анализирует статьи…'
+              : corpus?.status !== 'ready'
+                ? 'Сначала создайте индекс'
+                : 'Начать исследование'}
           </button>
           {submitError && <p className="error-message">{submitError}</p>}
         </form>
@@ -166,6 +214,39 @@ function App() {
               ))}
             </div>
           )}
+
+          <div className="corpus-panel">
+            <div className="corpus-title">
+              <div>
+                <p className="eyebrow">KNOWLEDGE BASE</p>
+                <h3>Локальный корпус</h3>
+              </div>
+              <span className={`corpus-state ${corpus?.status ?? 'unknown'}`}>
+                {corpus?.status ?? 'проверка'}
+              </span>
+            </div>
+            {corpusError && <p className="error-message">{corpusError}</p>}
+            {corpus && (
+              <>
+                <p className="corpus-copy">
+                  {corpus.indexed_chunks} / {corpus.dataset_chunks} фрагментов ·{' '}
+                  {corpus.embedding_model}
+                </p>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={!corpus.dataset_available || isIndexing}
+                  onClick={handleIndexCorpus}
+                >
+                  {isIndexing
+                    ? 'Индексация — это займёт несколько минут…'
+                    : corpus.status === 'ready'
+                      ? 'Переиндексировать'
+                      : 'Создать индекс'}
+                </button>
+              </>
+            )}
+          </div>
 
           <div className="model-manager">
             <p className="eyebrow">MODEL ROUTER</p>
@@ -206,19 +287,52 @@ function App() {
 
       {result && (
         <section className="result-card">
-          <p className="eyebrow">API CONTRACT ACTIVE</p>
-          <h2>Скелет принял запрос</h2>
-          <p>{result.message}</p>
-          <dl>
+          <div className="result-heading">
             <div>
-              <dt>Request ID</dt>
-              <dd>{result.request_id}</dd>
+              <p className="eyebrow">GROUNDED ANSWER</p>
+              <h2>Результат исследования</h2>
             </div>
-            <div>
-              <dt>Статус</dt>
-              <dd>{result.status}</dd>
+            <span className="route-badge">
+              {result.routing.provider} · {result.routing.model}
+            </span>
+          </div>
+          <p className="answer-text">{result.answer}</p>
+          <div className="result-meta">
+            <span>{(result.duration_ms / 1000).toFixed(1)} сек.</span>
+            <span>Покрытие источников: {Math.round(result.citation_coverage * 100)}%</span>
+            <span>{result.message}</span>
+          </div>
+
+          <div className="source-section">
+            <h3>Использованные статьи</h3>
+            <div className="source-grid">
+              {result.sources.map((source) => (
+                <a
+                  className="source-card"
+                  href={source.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  key={source.arxiv_id}
+                >
+                  <span>[{source.citation}] · arXiv:{source.arxiv_id}</span>
+                  <strong>{source.title}</strong>
+                </a>
+              ))}
             </div>
-          </dl>
+          </div>
+
+          <div className="evidence-section">
+            <h3>Релевантные фрагменты</h3>
+            {result.evidence.map((item) => (
+              <details key={item.chunk_id}>
+                <summary>
+                  [{item.citation}] стр. {item.page ?? '—'} · {item.section ?? 'раздел не указан'}
+                  <span>{item.score.toFixed(3)}</span>
+                </summary>
+                <p>{item.text}</p>
+              </details>
+            ))}
+          </div>
         </section>
       )}
 
@@ -226,6 +340,9 @@ function App() {
         <span>Данные остаются локальными по умолчанию.</span>
         <a href="http://localhost:8000/docs" target="_blank" rel="noreferrer">
           API documentation ↗
+        </a>
+        <a href="http://localhost:3001" target="_blank" rel="noreferrer">
+          Grafana ↗
         </a>
       </footer>
     </main>
